@@ -13,6 +13,199 @@
 # restrictions.
 #############################################################
 
+#############################################################
+# PART 1. Preparation of the modelling dataset (RME.rds)
+#
+# This script documents the workflow used to generate the
+# municipality-level dataset employed in the Bayesian
+# spatial analyses.
+#############################################################
+
+# -----------------------------------------------------------
+# Required packages
+# -----------------------------------------------------------
+
+library(dplyr)
+library(tidyverse)
+library(PHEindicatormethods)
+
+#############################################################
+# INPUT DATA
+#############################################################
+
+# mortality_microdata: mortality records with tuberculosis or TB sequelae as the underlying cause of death
+
+# population_data:
+# municipal population counts stratified by:
+#   - municipality
+#   - year
+#   - sex
+#   - age group
+
+#############################################################
+# STEP 1. PREPARE MORTALITY DATA
+#############################################################
+
+# Create age groups
+mortality_microdata <- mortality_microdata %>%
+  mutate(
+    age_group = case_when(
+      ANOSC >= 0  & ANOSC <= 14 ~ "0-14",
+      ANOSC >= 15 & ANOSC <= 44 ~ "15-44",
+      ANOSC >= 45 & ANOSC <= 64 ~ "45-64",
+      ANOSC >= 65 & ANOSC <= 74 ~ "65-74",
+      ANOSC >= 75 & ANOSC <= 84 ~ "75-84",
+      ANOSC >= 85              ~ "85+",
+      TRUE ~ NA_character_
+    )
+  )
+
+#############################################################
+# STEP 2. HANDLE MUNICIPAL IDENTIFIERS
+#############################################################
+
+# Municipality of residence was used as the primary geographical identifier.
+
+# If municipality of residence was unavailable, municipality of registration was used instead.
+
+mortality_microdata <- mortality_microdata %>%
+  mutate(
+    MUNRES_INE = case_when(
+      is.na(MUNRES_INE) ~ MUNINS_INE,
+      MUNRES_INE == 999 ~ MUNINS_INE,
+      TRUE ~ MUNRES_INE
+    )
+  )
+
+# Records with no valid municipality information were excluded.
+
+mortality_microdata <- mortality_microdata %>%
+  filter(MUNRES_INE != 999)
+
+#############################################################
+# STEP 3. GEOGRAPHIC HARMONISATION
+#############################################################
+
+# Municipal administrative changes were harmonised according to official INE/IGN procedures.
+
+# Example: Cotobade (36012) -> Cerdedo-Cotobade (36902)
+
+mortality_microdata <- mortality_microdata %>%
+  mutate(
+    INE_Mun = case_when(
+      MUNRES_INE == "36012" ~ "36902",
+      TRUE ~ as.character(MUNRES_INE)
+    )
+  )
+
+#############################################################
+# STEP 4. AGGREGATE OBSERVED DEATHS
+#############################################################
+
+observed_deaths <- mortality_microdata %>%
+  group_by(
+    age_group,
+    INE_Mun,
+    SEXO,
+    ANODEF
+  ) %>%
+  summarise(
+    N = n(),
+    .groups = "drop"
+  ) %>%
+  rename(
+    Anyo = ANODEF
+  )
+
+#############################################################
+# STEP 5. PREPARE POPULATION DATA
+#############################################################
+
+# Population data were harmonised to the same municipal geography used for mortality records.
+
+population_data <- population_data %>%
+  mutate(
+    INE_Mun = stringr::str_pad(
+      INE_Mun,
+      width = 5,
+      pad = "0"
+    )
+  )
+
+#############################################################
+# STEP 6. MERGE MORTALITY AND POPULATION DATA
+#############################################################
+
+analysis_data <- population_data %>%
+  left_join(
+    observed_deaths,
+    by = c(
+      "age_group",
+      "INE_Mun",
+      "SEXO",
+      "Anyo"
+    )
+  )
+
+analysis_data <- analysis_data %>%
+  mutate(
+    N = ifelse(is.na(N), 0, N)
+  )
+
+#############################################################
+# STEP 7. CALCULATE NATIONAL REFERENCE RATES
+#############################################################
+
+analysis_data <- analysis_data %>%
+  group_by(age_group, SEXO, Anyo) %>%
+  mutate(
+    deaths_ref = sum(N),
+    population_ref = sum(population)
+  ) %>%
+  ungroup()
+
+#############################################################
+# STEP 8. CALCULATE EXPECTED DEATHS
+#############################################################
+
+# Expected deaths were calculated by indirect standardisation using national age-, sex- and year-specific mortality rates.
+
+RME <- analysis_data %>%
+  group_by(INE_Mun) %>%
+  calculate_ISRatio(
+    x = N,
+    n = population,
+    x_ref = deaths_ref,
+    n_ref = population_ref,
+    refpoptype = "field",
+    type = "full"
+  )
+
+#############################################################
+# OUTPUT
+#############################################################
+
+# RME contains:
+#
+# - observed deaths
+# - expected deaths
+# - crude standardized mortality ratios (SMR)
+#
+# This municipality-level dataset was subsequently used as input for the Bayesian BYM2 models.
+
+saveRDS(
+  RME,
+  "RME.rds"
+)
+
+#############################################################
+# PART 2. BYM2 model implementation.
+#
+# This script implements the BYM2 model used to estimate
+# municipality-level smoothed standardized mortality ratios
+# (sSMR) and exceedance probabilities.
+#############################################################
+
 # -----------------------------------------------------------
 # Required packages
 # -----------------------------------------------------------
@@ -38,8 +231,7 @@ library(spdep)
 # 2. Adjacency graph file (adjacency_graph.txt)
 #    INLA graph defining municipality neighbourhood structure
 #
-# Replace the example paths below with the corresponding
-# locations on your system.
+# Replace the example paths below with the corresponding locations on your system.
 # -----------------------------------------------------------
 
 project_dir <- "path/to/project_directory"
@@ -113,8 +305,7 @@ datos$ic95low <- m1$summary.fitted.values$`0.025quant`
 datos$mean <- m1$summary.fitted.values$mean
 datos$ic95hi <- m1$summary.fitted.values$`0.975quant`
 
-# Exceedance probability:
-# P(sSMR > 1)
+# Exceedance probability: P(sSMR > 1)
 
 datos$exceedance <- sapply(
   m1$marginals.fitted.values,
